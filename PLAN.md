@@ -18,8 +18,16 @@
 - Значит, «копия десктопа» на Android — это **нативная Kotlin-оболочка над официальным Webapp v1.0.0**
   плюс нативные мосты для того, чего WebView не умеет (уведомления, файлы, микрофон, share, back, терминальные клавиши).
   Нативно переписывать 640 тыс. строк UI бессмысленно: это месяцы работы и постоянное отставание от апстрима.
-- Срок: **~2,5–3 недели** до релиза 1.0.0. Работающий телефонный UI можно получить уже на этапе 0 за день,
+- Срок: **~2–2,5 недели** до релиза 1.0.0. Работающий телефонный UI можно получить уже на этапе 0 за день,
   если обновить сервер.
+
+### Принятые решения (10.12.2026)
+| Вопрос | Решение |
+|---|---|
+| Адрес | `https://hermes.kvnx.io` через Cloudflare Tunnel `hermes` → `127.0.0.1:9120` на germany-12g |
+| Вход | Логин и пароль (`hermes webapp password`) |
+| Уведомления, когда приложение закрыто | Telegram (@n1lex_helper_bot), свой push не делаем |
+| Дистрибуция | Только APK через GitHub Releases, Google Play не нужен |
 
 ---
 
@@ -70,7 +78,7 @@ Quick Entry, `read_window_below`, внешний терминал, апдейт�
 │   ├─ WebChromeClient: файлы, разрешения mic/cam, title, window.open  │
 │   └─ WebViewClient: allowlist origin, внешние ссылки → Custom Tabs   │
 │ Services: NotificationBridge · DownloadBridge · ShareReceiver ·      │
-│           TurnKeepAliveService (FGS) · PushReceiver (этап 3)         │
+│           TurnKeepAliveService (FGS)                                 │
 │ Storage: DataStore + Android Keystore (машины, токены, настройки)    │
 └──────────────────────────────────────────────────────────────────────┘
                  │ HTTPS/WSS (Cloudflare Tunnel / Tailscale)
@@ -90,15 +98,16 @@ DataStore, Keystore, WorkManager. Внешних SDK по минимуму (FCM 
   смотрим `auth_required`, `auth_providers`, `auth_flows` и версию. Понятные ошибки: «не v1.0.0», «Webapp выключен»,
   «нет HTTPS → микрофон и уведомления не будут работать».
 - **Ошибки и оффлайн**: машина недоступна, протух вход, WebView устарел. На каждом экране есть Retry.
-- **Настройки оболочки**: машины, блокировка по биометрии, уведомления, push-канал, сброс данных WebView.
+- **Настройки оболочки**: машины, блокировка по биометрии, уведомления, сброс данных WebView.
 
-### 3.2 Вход
-- Password-only (`hermes webapp password`): родная страница `/login` внутри WebView, cookie
-  `hermes_session_at` хранится в CookieManager. Для MVP этого хватает.
-- Nous OAuth: проходим тот же `/auth/login` в WebView (IdP Nous Portal, не Google, поэтому в WebView пускает).
-  Потом можно перейти на Custom Tabs + `/auth/native/*` (RFC 8252), как в официальном приложении. Минус: эти токены
-  bearer, а Webapp живёт на cookie, поэтому понадобится обмен. Это исследовательская задача этапа 3.
-- Deployment session token (`HERMES_DASHBOARD_SESSION_TOKEN`) не берём: браузерного входа у него нет.
+### 3.2 Вход (решено: логин и пароль)
+- Провайдер `basic` (`hermes webapp password`): родная страница `/login` внутри WebView, cookie
+  `hermes_session_at` (по умолчанию живёт 12 ч, `session_ttl_seconds`) хранится в CookieManager и переживает перезапуск приложения.
+- Пароль по желанию кладём в Android Autofill или Credential Manager. Сами пароль не храним.
+- Вход по паролю светится в публичный интернет, поэтому: длинный случайный пароль, rate limit Hermes (10 попыток в минуту
+  с IP), журнал `logs/dashboard-auth.log`. Если понадобится второй слой, ставим Cloudflare Access (email OTP):
+  его страница входа нормально работает в WebView.
+- Nous OAuth и `/auth/native/*` не нужны.
 
 ### 3.3 Мосты WebView ↔ Android
 | # | Что | Как |
@@ -127,10 +136,8 @@ DataStore, Keystore, WorkManager. Внешних SDK по минимуму (FCM 
 - Пока идёт ход и приложение свёрнуто, работает `TurnKeepAliveService` (foreground service): процесс и WebSocket
   живут, а Webapp сам шлёт уведомление «готово / нужен approve» через мост №1. Сигнал «ход идёт» берём из событий
   Webapp (tab attention, title, notify). Как именно, выясняем на этапе 2.
-- Когда приложение закрыто (этап 3), есть три варианта, выбрать один:
-  1. **ntfy**: в Hermes v1.0.0 это встроенная платформа (`website/docs/user-guide/messaging/ntfy.md`), плюс UnifiedPush-приёмник в приложении. Без Google, свой сервер.
-  2. **FCM**: маленький плагин или хук gateway шлёт пуш на «ход завершён» и «нужен approve». Нужен Firebase-проект.
-  3. **Telegram**: уже настроен (@n1lex_helper_bot). Ничего не делаем, но уведомление придёт не в наше приложение.
+- Когда приложение закрыто, уведомления идут через **Telegram** (решено). Бот @n1lex_helper_bot уже настроен,
+  cron/routines и доставка Hermes умеют туда писать. Свой push (FCM, ntfy) не делаем.
 
 ---
 
@@ -138,14 +145,15 @@ DataStore, Keystore, WorkManager. Внешних SDK по минимуму (FCM 
 
 Сейчас там Hermes **v0.22.7**, а нужен **v1.0.0**: в нём Webapp обслуживает сам gateway.
 
-1. Бэкап `~/.hermes` (`hermes backup` или tar). Обновить до v1.0.0 (`hermes update`). Перезапуск gateway делать
-   в тихое окно: на нём висят Telegram-пользователи (allowlist и профиль `misha`).
+1. Бэкап `~/.hermes` (`hermes backup` → `/root/backups/hermes-backup-pre-v1.0.0.zip`). Обновить до v1.0.0
+   (`hermes update`). Апдейт сам перезапускает gateway (сначала дренирует ходы, SIGUSR1) и процесс `serve` десктопа
+   по SSH (десктоп поднимет его заново при переподключении).
 2. `hermes webapp --build-only`, потом `webapp.enabled: true`. Слушатель на `127.0.0.1:9120`.
-3. HTTPS: 443 занят xray Reality, поэтому только **Cloudflare Tunnel** (`cloudflared` на хосте уже авторизован)
-   → `https://hermes.<домен>` → `127.0.0.1:9120`. WebSocket через туннель работает.
-   Запасной путь: Tailscale Serve.
-4. Вход: `hermes webapp password --username …` (MVP) **или** `hermes webapp register --public-url https://hermes.<домен>` (Nous OAuth).
-   Проверка: `curl https://hermes.<домен>/api/status | jq '.auth_required,.auth_providers,.auth_flows'`.
+3. HTTPS: 443 занят xray Reality, поэтому **Cloudflare Tunnel `hermes`** (зона `kvnx.io` уже в Cloudflare,
+   `cloudflared` авторизован) → `https://hermes.kvnx.io` → `127.0.0.1:9120`; systemd --user unit `hermes-tunnel.service`.
+   cloudflared подключается с loopback, поэтому `trusted_proxies` не нужен.
+4. Вход: `webapp.public_url: https://hermes.kvnx.io`, `hermes webapp password --username …` (пароль вводит владелец сам).
+   Проверка: `curl https://hermes.kvnx.io/api/status | jq '.auth_required,.auth_providers'` → `true`, `["basic"]`.
 5. `hermes sessions adopt` (и `-p misha`), чтобы старые чаты можно было продолжать из Webapp.
 6. Важно: «One owner per Hermes». Любой, кто залогинился в Webapp, видит **всех** агентов этого gateway,
    включая `misha`. Если приложением будет пользоваться кто-то кроме владельца, ему нужен отдельный инстанс,
@@ -175,14 +183,14 @@ DataStore, Keystore, WorkManager. Внешних SDK по минимуму (FCM 
 
 ### Этап 0. Сервер и проверка на реальном телефоне (0,5–1 день)
 - Пункты раздела 4: v1.0.0, Webapp, туннель, вход.
-- Открыть `https://hermes.<домен>` в Chrome на телефоне и пройти чек-лист: чат со стримингом, approvals,
+- Открыть `https://hermes.kvnx.io` в Chrome на телефоне и пройти чек-лист: чат со стримингом, approvals,
   вложения, голос, терминал, Files/Review, Routines, Settings.
 - Замерить вес бандла и холодный старт на телефоне.
 - **Готово, когда** Webapp v1.0.0 работает с телефона по HTTPS и есть список багов и пробелов мобильного Webapp.
 
 ### Этап 1. MVP-оболочка (3–4 дня)
 - Скелет проекта (`app/`, Gradle KTS, version catalog), CI в GitHub Actions: сборка, lint, подписанный APK в Releases.
-- Экраны Splash, Подключение (проба `/api/status`) и Ошибки. WebView-хост, вход (password/OAuth в WebView),
+- Экраны Splash, Подключение (проба `/api/status`) и Ошибки. WebView-хост, вход по паролю на `/login` в WebView,
   мосты 2, 3, 4, 6, 7, 8, 9. Проверка минимальной версии WebView: нужен свежий Chromium, Webapp
   использует CSS anchor positioning, `content-visibility`, `:has`.
 - **Готово, когда** APK ставится, подключается к germany-12g, все разделы десктопа открываются, можно отправить
@@ -196,22 +204,21 @@ DataStore, Keystore, WorkManager. Внешних SDK по минимуму (FCM 
 - **Готово, когда** уведомление об окончании хода приходит при свёрнутом приложении, шаринг из галереи
   попадает в composer, в терминале работают Ctrl+C и стрелки.
 
-### Этап 3. Push при закрытом приложении и нативный вход (3–5 дней)
-- Выбранный канал из 3.4: ntfy+UnifiedPush или FCM-плагин gateway. Тап по пушу открывает нужный чат.
-- Исследование: Custom Tabs + `/auth/native/*` вместо входа в WebView.
-- Опционально: bubble/floating chat как аналог HUD.
-- **Готово, когда** пуш «нужен approve» приходит при убитом приложении и открывает approval.
+### Этап 3. Опционально, после релиза
+- Bubble/floating chat как аналог HUD.
+- Cloudflare Access как второй слой перед `/login`, если захочется.
+- Push не делаем: при закрытом приложении уведомления идут в Telegram.
 
 ### Этап 4. Качество и релиз 1.0.0 (2–3 дня)
 - Инструментальные тесты: Espresso-Web smoke против песочного gateway (`HERMES_HOME=…/scratch`),
   тесты мостов, проверка allowlist origin.
 - Краши: локальный лог и экспорт, без сторонних SDK.
 - `versionName 1.0.0`, совпадает с Hermes v1.0.0. Если сервер старше 1.0.0, оболочка предупреждает.
-- Дистрибуция: APK в GitHub Releases (+ Obtainium). Google Play отдельным решением: имя «Hermes» конфликтует
-  с официальным приложением Nous, нужно другое название в сторе.
+- Дистрибуция: **только APK** в GitHub Releases (подписан своим ключом, keystore в секретах GitHub Actions).
+  Обновления: оболочка сама проверяет latest release и предлагает скачать APK (или через Obtainium).
 - README: установка, настройка сервера, безопасность.
 
-**Итого:** ~12–18 рабочих дней.
+**Итого:** ~10–14 рабочих дней (этапы 0–2 и 4).
 
 ---
 
@@ -222,7 +229,8 @@ DataStore, Keystore, WorkManager. Внешних SDK по минимуму (FCM 
 | Прыжок сервера 0.22.7 → 1.0.0 сломает gateway (Telegram, профили) | Бэкап, обновление в тихое окно, `hermes doctor`; откат на тег v0.22.7 |
 | Мобильный Webapp v1.0.0 сырой в отдельных местах | Этап 0 выявит; фиксы шлём PR в апстрим, у себя не форкаем |
 | Тяжёлый бандл, медленный холодный старт | HTTP-кэш WebView, прогрев на splash, замер на этапе 0 |
-| WebView без Notification и Web Push | Полифилл через мост и свой FGS/push (раздел 3.4) |
+| WebView без Notification и Web Push | Полифилл через мост и FGS, пока приложение свёрнуто; закрытое приложение — Telegram (раздел 3.4) |
+| Пароль на публичном адресе | Длинный случайный пароль, rate limit Hermes, аудит-лог; при необходимости Cloudflare Access |
 | Plain HTTP по LAN режет микрофон, уведомления и буфер | Только HTTPS (туннель или Tailscale Serve), оболочка предупреждает |
 | Изменения апстрима (имена событий, глобалы) ломают мосты | Мосты опираются на публичное поведение браузера (Notification, paste/drop, Esc), а не на внутренности React; smoke-тесты на каждый апдейт сервера |
 | Все залогиненные видят всех агентов | Приложение для владельца; другим людям отдельные инстансы |
@@ -237,7 +245,7 @@ hermes_android/
 │  ├─ ui/            # Compose: splash, connect, errors, settings, theme (Portal tokens)
 │  ├─ web/           # HermesWebActivity, WebView setup, clients, bridges
 │  ├─ bridge/        # notifications, downloads, share, clipboard, terminal keys
-│  ├─ service/       # TurnKeepAliveService, push receiver
+│  ├─ service/       # TurnKeepAliveService
 │  └─ data/          # machines, DataStore/Keystore
 ├─ app/src/main/assets/bridge/*.js   # document-start полифиллы
 ├─ app/src/main/res/font/            # Oswald, Mona Sans, JetBrains Mono (OFL)
@@ -253,8 +261,4 @@ hermes_android/
 
 ## 9. Открытые вопросы
 
-1. Домен для HTTPS-доступа к gateway (например `hermes.kvnx.io`) и Cloudflare Tunnel или Tailscale.
-2. Вход: логин/пароль (быстро) или Nous OAuth.
-3. Push при закрытом приложении: ntfy (свой), FCM или хватит Telegram.
-4. Дистрибуция: только APK или ещё Google Play (тогда другое имя).
-5. Кто пользуется: только владелец или ещё кто-то (тогда отдельные инстансы).
+1. Кто пользуется: только владелец или ещё кто-то (тогда отдельные инстансы).
