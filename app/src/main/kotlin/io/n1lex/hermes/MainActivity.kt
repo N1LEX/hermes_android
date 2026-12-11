@@ -131,7 +131,18 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
                     is Screen.Error -> ErrorScreen(s.title, s.message, onRetry = ::retry, onChangeMachine = ::changeMachine)
                     Screen.Web -> Box(Modifier.fillMaxSize().background(Color(barColor))) {
                         AndroidView(
-                            factory = { host!!.webView.also { (it.parent as? ViewGroup)?.removeView(it) } },
+                            // MATCH_PARENT is essential: with Compose's default WRAP_CONTENT the WebView sizes
+                            // its initial containing block to the content, so the Webapp's html/body/#root
+                            // `height: 100%` collapses to 0 and the screen stays blank.
+                            factory = {
+                                host!!.webView.also {
+                                    (it.parent as? ViewGroup)?.removeView(it)
+                                    it.layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    )
+                                }
+                            },
                             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
                         )
                     }

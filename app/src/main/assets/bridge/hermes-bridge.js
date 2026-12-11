@@ -35,16 +35,20 @@
   else document.addEventListener('DOMContentLoaded', watchThemeColor, { once: true });
 
   // Bridge 6: Android back. Kotlin calls this; it answers whether the page consumed it.
-  var OPEN_LAYER = '[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[aria-modal="true"]';
+  // Layers the Webapp closes on Escape: dialogs/menus/popovers, and the redesign's compact sheets
+  // (chat sidebar, page panel, nav rail), which it mirrors onto <html data-portal-sheet>.
+  var OPEN_LAYER = '[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[aria-modal="true"],' +
+    '[data-radix-popper-content-wrapper]';
   function visible(el) {
     var r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
   }
   window.__hermesAndroidBack = function () {
     var layers = Array.prototype.filter.call(document.querySelectorAll(OPEN_LAYER), visible);
-    if (layers.length) {
-      var target = document.activeElement && document.activeElement !== document.body
-        ? document.activeElement : layers[layers.length - 1];
+    var sheet = document.documentElement.hasAttribute('data-portal-sheet');
+    if (layers.length || sheet) {
+      var active = document.activeElement;
+      var target = active && active !== document.body ? active : (layers[layers.length - 1] || document.body);
       var init = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
       target.dispatchEvent(new KeyboardEvent('keydown', init));
       target.dispatchEvent(new KeyboardEvent('keyup', init));

@@ -318,6 +318,13 @@ class HermesWebHost(
                         val a = parts.getOrNull(3)?.trim()?.toFloat()?.let { (it * 255).toInt().coerceIn(0, 255) } ?: 255
                         if (a == 0) null else android.graphics.Color.argb(255, r, g, b)
                     }
+                    s.startsWith("color(srgb") -> {
+                        // Chromium serialises color-mix()/oklch results as color(srgb r g b [/ a]), 0..1.
+                        val parts = s.substringAfter("srgb").substringBefore(')').split(' ', '/').filter { it.isNotBlank() }
+                        val (r, g, b) = parts.take(3).map { (it.toFloat() * 255).toInt().coerceIn(0, 255) }
+                        val a = parts.getOrNull(3)?.toFloat() ?: 1f
+                        if (a == 0f) null else android.graphics.Color.argb(255, r, g, b)
+                    }
                     else -> null
                 }
             }.getOrNull()
