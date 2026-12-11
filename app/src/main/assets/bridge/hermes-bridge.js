@@ -401,6 +401,11 @@
       root.style.setProperty('--browser-viewport-height', Math.max(1, innerHeight - px) / zoom + 'px');
       root.style.setProperty('--browser-viewport-top', '0px');
       root.setAttribute('data-browser-viewport', '');
+    } else if (root && px === 0) {
+      // Keyboard gone: full height in this frame too, not one frame later.
+      root.removeAttribute('data-browser-viewport');
+      root.style.removeProperty('--browser-viewport-height');
+      root.style.removeProperty('--browser-viewport-top');
     }
     if (vv) { try { vv.dispatchEvent(new Event('resize')); } catch (e) { /* */ } }
     clearTimeout(kbSettle);
@@ -434,12 +439,20 @@
       return;
     }
     var delta = to - from;
+    // Opening: the layout stays at the old size (the thread fills the space above the composer) and
+    // the composer rises with the keyboard; the new size comes when the keyboard settles.
+    // Closing: the new, taller size is applied right away so the thread fills in behind the
+    // keyboard as it leaves, and the composer starts at the keyboard edge and sinks with it.
+    // (Keeping the old size while closing left a blank strip above the sinking composer.)
+    var closing = delta < 0;
+    if (closing) window.__hermesAndroidKeyboard(to);
     var frames = curve.map(function (v, i) {
-      return { offset: i / (curve.length - 1), transform: 'translateY(' + (-delta * v).toFixed(1) + 'px)' };
+      var ty = closing ? delta * (1 - v) : -delta * v;
+      return { offset: i / (curve.length - 1), transform: 'translateY(' + ty.toFixed(1) + 'px)' };
     });
     var late = startedAt ? Math.max(0, Math.min(duration, Date.now() - startedAt)) : 16;
     try {
-      var anim = el.animate(frames, { duration: duration, easing: 'linear', fill: 'forwards' });
+      var anim = el.animate(frames, { duration: duration, easing: 'linear', fill: closing ? 'none' : 'forwards' });
       // Pin it to the keyboard's clock: the IME started at startedAt (wall clock, shared by Kotlin
       // and JS); this message may arrive a little later.
       if (document.timeline && document.timeline.currentTime != null) {
@@ -450,6 +463,7 @@
       window.__hermesAndroidKeyboard(to);
       return;
     }
+    if (closing) return;
     // The shell's end-of-animation message normally applies the size; this is the fallback.
     kbAnimTimer = setTimeout(function () { window.__hermesAndroidKeyboard(to); }, duration - late + 250);
   };
