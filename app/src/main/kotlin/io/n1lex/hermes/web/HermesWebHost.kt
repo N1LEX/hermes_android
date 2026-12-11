@@ -114,11 +114,13 @@ class HermesWebHost(
     // A (re)load replaces the document; messages wait for the new page's bridge `ready`.
     fun load(path: String = "/") {
         bridgeReady = false
+        lastKeyboardInset = -1f
         webView.loadUrl(origin + path)
     }
 
     fun reload() {
         bridgeReady = false
+        lastKeyboardInset = -1f
         webView.reload()
     }
 
@@ -151,6 +153,15 @@ class HermesWebHost(
         val msg = JSONObject().put("type", "notifyClick").put("id", pageId).put("sessionId", sessionId)
         ownerJson?.let { runCatching { msg.put("owner", JSONObject(it)) } }
         deliver(msg)
+    }
+
+    private var lastKeyboardInset = -1f
+
+    /** CSS px at the bottom of the WebView covered by the keyboard (and the terminal key row). */
+    fun keyboardInset(cssPx: Float) {
+        if (kotlin.math.abs(cssPx - lastKeyboardInset) < 0.5f) return
+        lastKeyboardInset = cssPx
+        webView.evaluateJavascript("window.__hermesAndroidKeyboard && window.__hermesAndroidKeyboard($cssPx)", null)
     }
 
     /** Presses a terminal key (Escape, Tab, Ctrl, Alt, Arrow…, Home, End, PageUp, PageDown). */

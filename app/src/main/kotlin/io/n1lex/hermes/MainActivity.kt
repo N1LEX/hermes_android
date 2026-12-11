@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,9 +31,16 @@ import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.union
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -75,6 +81,8 @@ private sealed interface Screen {
     data class Error(val title: String, val message: String) : Screen
 }
 
+/** TerminalKeyRow: 40dp keys + 2×4dp padding. */
+private val TERMINAL_ROW_HEIGHT = 48.dp
 private const val KEY_NOTIF_ASKED = "notifications_asked"
 /** The title's ● can blink away during an attention flash; treat it as running this long after. */
 private const val WORKING_GRACE_MS = 8_000L
@@ -178,16 +186,25 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
                         onConnect = ::connect,
                     )
                     is Screen.Error -> ErrorScreen(s.title, s.message, onRetry = ::retry, onChangeMachine = ::changeMachine)
-                    Screen.Web -> Column(
+                    Screen.Web -> Box(
                         Modifier
                             .fillMaxSize()
                             // Insets show the top colour above the page and the bottom one below it.
                             .drawBehind {
                                 drawRect(Color(barColor), size = Size(size.width, size.height / 2))
                                 drawRect(Color(navBarColor), topLeft = Offset(0f, size.height / 2), size = Size(size.width, size.height / 2))
-                            }
-                            .windowInsetsPadding(WindowInsets.safeDrawing),
+                            },
                     ) {
+                        // The keyboard never resizes the WebView: resizing it on every frame of the IME
+                        // animation relayouts the whole Webapp per frame and stutters. The page is told
+                        // how much the keyboard (plus the terminal key row) covers, frame by frame, and
+                        // fits itself into the rest (HermesWebHost.keyboardInset).
+                        val density = LocalDensity.current
+                        val imeBottom = WindowInsets.ime.getBottom(density)
+                        val barsBottom = WindowInsets.systemBars.getBottom(density)
+                        val rowPx = if (terminalFocused) with(density) { TERMINAL_ROW_HEIGHT.roundToPx() } else 0
+                        val coveredPx = (imeBottom - barsBottom).coerceAtLeast(0) + rowPx
+                        SideEffect { host?.keyboardInset(coveredPx / density.density) }
                         AndroidView(
                             // MATCH_PARENT is essential: with Compose's default WRAP_CONTENT the WebView sizes
                             // its initial containing block to the content, so the Webapp's html/body/#root
@@ -201,10 +218,19 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
                                     )
                                 }
                             },
-                            modifier = Modifier.fillMaxWidth().weight(1f),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)),
                         )
                         if (terminalFocused) {
-                            TerminalKeyRow(stickyCtrl, stickyAlt) { key -> host?.terminalKey(key) }
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.systemBars)),
+                                contentAlignment = Alignment.BottomCenter,
+                            ) {
+                                TerminalKeyRow(stickyCtrl, stickyAlt) { key -> host?.terminalKey(key) }
+                            }
                         }
                     }
                 }

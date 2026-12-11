@@ -354,6 +354,47 @@
   });
 
   // ---- Native → page --------------------------------------------------------------------------
+  // Bridge 12: soft keyboard. The shell keeps the WebView full height and reports, every frame of
+  // the IME animation, how many CSS px at the bottom the keyboard covers. The page is shown a
+  // visualViewport that much shorter: the Webapp's own `resizes-visual` path (lib/browser-viewport.ts)
+  // then fits #root above the keyboard and raises data-virtual-keyboard — the iOS Safari behaviour,
+  // with a cheap per-frame layout instead of a WebView resize per frame.
+  var kbCovered = 0, kbSettle = 0;
+  var vv = window.visualViewport;
+  var vvHeight = window.VisualViewport && Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height');
+  if (vv && vvHeight && vvHeight.get) {
+    try {
+      Object.defineProperty(vv, 'height', {
+        configurable: true,
+        get: function () { return Math.max(1, vvHeight.get.call(vv) - kbCovered); }
+      });
+    } catch (e) { /* keep the native viewport */ }
+  }
+  window.__hermesAndroidKeyboard = function (px) {
+    px = Math.max(0, +px || 0);
+    if (Math.abs(px - kbCovered) < 0.5) return;
+    kbCovered = px;
+    document.documentElement.style.setProperty('--hermes-android-keyboard', px + 'px');
+    // Fit #root right away, in this frame, as browser-viewport.ts would on its next animation frame.
+    var root = document.getElementById('root');
+    if (root && px > 0 && document.documentElement.dataset.hermesDesktopHost === 'browser') {
+      var zoom = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+      root.style.setProperty('--browser-viewport-height', Math.max(1, innerHeight - px) / zoom + 'px');
+      root.style.setProperty('--browser-viewport-top', '0px');
+      root.setAttribute('data-browser-viewport', '');
+    }
+    if (vv) { try { vv.dispatchEvent(new Event('resize')); } catch (e) { /* */ } }
+    clearTimeout(kbSettle);
+    // Once the keyboard settles, keep the field being typed into in sight (WebView would have done
+    // this itself after a resize).
+    kbSettle = setTimeout(function () {
+      var a = document.activeElement;
+      if (kbCovered > 0 && a && a !== document.body && a.scrollIntoView) {
+        try { a.scrollIntoView({ block: 'nearest' }); } catch (e) { /* */ }
+      }
+    }, 180);
+  };
+
   window.__hermesAndroidReceive = function (msg) {
     switch (msg && msg.type) {
       case 'notifyPermission':
