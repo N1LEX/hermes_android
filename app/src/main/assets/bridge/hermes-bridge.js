@@ -96,6 +96,19 @@
     return 'none';
   };
 
+  // Bridge 13: a pick in the compact chats sheet that doesn't change the route (New chat while already
+  // on a new chat) leaves the sheet open over the focused composer with the keyboard up. The Webapp
+  // closes sheets only on navigation; here, focus landing in the composer while a sheet is open
+  // closes it too — the user is about to type into the chat, not the sheet.
+  document.addEventListener('focusin', function (e) {
+    var sheet = document.documentElement.getAttribute('data-portal-sheet');
+    if (!sheet || !e.target || !e.target.closest) return;
+    if (!e.target.closest('[data-slot="composer-rich-input"]')) return;
+    if (sheet === 'sessions' || sheet === 'pane') {
+      window.dispatchEvent(new CustomEvent('hermes:pane-toggle-reveal', { detail: { id: 'sessions', mode: 'close' } }));
+    }
+  }, true);
+
   // Bridge 3 (blob: downloads): DownloadManager cannot fetch blob: URLs, so the page reads the
   // blob and hands it over as base64. Size is capped on the Kotlin side.
   window.__hermesAndroidSaveBlob = function (url, filename, mime) {
