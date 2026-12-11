@@ -28,6 +28,8 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -100,6 +102,18 @@ class HermesWebHost(
         }
         webView.setBackgroundColor(android.graphics.Color.parseColor("#0A0A1A"))
         webView.overScrollMode = WebView.OVER_SCROLL_NEVER
+        // The shell owns the keyboard (MainActivity reports it to the page frame by frame). Newer
+        // WebViews also react to IME insets on their own — shrinking the visual viewport and panning
+        // the focused field into view — which doubles up and shoves the page off screen. Hide the IME
+        // from the WebView entirely.
+        ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
+            val stripped = WindowInsetsCompat.Builder(insets)
+                .setInsets(WindowInsetsCompat.Type.ime(), androidx.core.graphics.Insets.NONE)
+                .setVisible(WindowInsetsCompat.Type.ime(), false)
+                .build()
+            ViewCompat.onApplyWindowInsets(v, stripped)
+            insets
+        }
         // Keep the renderer at foreground priority when the app is in the background, so an
         // answer that is still streaming can arrive and raise its notification.
         webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)

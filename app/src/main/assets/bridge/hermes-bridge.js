@@ -362,11 +362,19 @@
   var kbCovered = 0, kbSettle = 0;
   var vv = window.visualViewport;
   var vvHeight = window.VisualViewport && Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height');
+  // Newer WebViews shrink visualViewport for the keyboard themselves (edge-to-edge IME insets). The
+  // shell strips IME insets from the WebView so that should not happen; if a WebView still does it,
+  // its own number wins and nothing is subtracted twice.
+  function nativeVvHeight() { return vvHeight.get.call(vv); }
+  function nativeHandlesKeyboard() { return kbCovered > 0 && innerHeight - nativeVvHeight() > kbCovered / 2; }
   if (vv && vvHeight && vvHeight.get) {
     try {
       Object.defineProperty(vv, 'height', {
         configurable: true,
-        get: function () { return Math.max(1, vvHeight.get.call(vv) - kbCovered); }
+        get: function () {
+          var h = nativeVvHeight();
+          return nativeHandlesKeyboard() ? h : Math.max(1, h - kbCovered);
+        }
       });
     } catch (e) { /* keep the native viewport */ }
   }
@@ -377,7 +385,7 @@
     document.documentElement.style.setProperty('--hermes-android-keyboard', px + 'px');
     // Fit #root right away, in this frame, as browser-viewport.ts would on its next animation frame.
     var root = document.getElementById('root');
-    if (root && px > 0 && document.documentElement.dataset.hermesDesktopHost === 'browser') {
+    if (root && px > 0 && !nativeHandlesKeyboard() && document.documentElement.dataset.hermesDesktopHost === 'browser') {
       var zoom = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
       root.style.setProperty('--browser-viewport-height', Math.max(1, innerHeight - px) / zoom + 'px');
       root.style.setProperty('--browser-viewport-top', '0px');
@@ -392,6 +400,10 @@
       if (kbCovered > 0 && a && a !== document.body && a.scrollIntoView) {
         try { a.scrollIntoView({ block: 'nearest' }); } catch (e) { /* */ }
       }
+      // The app shell never scrolls as a document; a scrollIntoView (ours or the WebView's own
+      // focus handling) that moved <html> would push the top bar off screen.
+      var se = document.scrollingElement;
+      if (se && (se.scrollTop || se.scrollLeft)) { se.scrollTop = 0; se.scrollLeft = 0; }
     }, 180);
   };
 
