@@ -28,7 +28,7 @@ async def main():
                               (f'__Host-hermes_session_provider_{gw}', 'basic'), (f'__Host-hermes_webapp_signin_{gw}', D['signin'])):
                 await call('Network.setCookie', name=name, value=val, url='https://hermes.kvnx.io/', secure=True,
                            httpOnly=True, sameSite='Lax', path='/', expires=time.time() + 86400 * 7)
-            await call('Page.navigate', url='https://hermes.kvnx.io/')
+            await call('Page.navigate', url=__import__('os').environ.get('TARGET_URL', 'https://hermes.kvnx.io/'))
         end = time.time() + WAIT
         while time.time() < end:
             try:

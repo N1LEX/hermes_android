@@ -76,4 +76,25 @@
   }, true);
 
   send({ type: 'ready', href: location.href });
+
+  // Layout fixes for the Webapp's touch layout (Hermes v1.0.x), scoped to the browser host so a
+  // future upstream fix simply wins or makes them no-ops:
+  // - desktop-styled scrollbars (::-webkit-scrollbar) paint as thick bars beside tab strips and
+  //   page edges on Android; touch scrolling needs none;
+  // - the segmented control keeps its 36px desktop height while its buttons take the 44px touch
+  //   target, so the selected pill hangs out of the frame.
+  var FIXES =
+    "html[data-hermes-desktop-host='browser'] *{scrollbar-width:none!important}" +
+    // WebView still paints ::-webkit-scrollbar rules even with scrollbar-width set.
+    "html[data-hermes-desktop-host='browser'] ::-webkit-scrollbar{display:none!important;width:0!important;height:0!important}" +
+    "html[data-hermes-desktop-host='browser'] [data-slot='segmented-control']{height:auto!important;align-items:stretch}";
+  function installFixes() {
+    if (document.getElementById('hermes-android-fixes')) return;
+    var style = document.createElement('style');
+    style.id = 'hermes-android-fixes';
+    style.textContent = FIXES;
+    (document.head || document.documentElement).appendChild(style);
+  }
+  if (document.documentElement) installFixes();
+  else document.addEventListener('DOMContentLoaded', installFixes, { once: true });
 })();
