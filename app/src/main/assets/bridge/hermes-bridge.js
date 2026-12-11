@@ -59,16 +59,29 @@
     if (barTimer) return;
     barTimer = setTimeout(function () { barTimer = 0; reportThemeColor(); }, 120);
   }
+  // Sampling hit-tests (elementFromPoint), which forces a layout when the page is dirty: never run it
+  // on every DOM change. What moves the edge colours is the theme, a sheet, the route or the size —
+  // all visible on <html>/<body> attributes or window events — plus a slow idle re-check for the rest.
   function watchThemeColor() {
     scheduleThemeColor();
-    new MutationObserver(scheduleThemeColor).observe(document.documentElement, {
-      subtree: true, childList: true, attributes: true,
-      attributeFilter: ['content', 'class', 'data-theme', 'data-hermes-mode', 'data-portal-sheet', 'style', 'open']
-    });
+    var mo = new MutationObserver(scheduleThemeColor);
+    var opts = { attributes: true, attributeFilter: ['class', 'style', 'data-theme', 'data-hermes-mode', 'data-portal-sheet', 'data-shell'] };
+    mo.observe(document.documentElement, opts);
+    var head = document.head;
+    if (head) new MutationObserver(scheduleThemeColor).observe(head, { subtree: true, attributes: true, attributeFilter: ['content'] });
+    function observeBody() { if (document.body) mo.observe(document.body, opts); }
+    if (document.body) observeBody(); else document.addEventListener('DOMContentLoaded', observeBody, { once: true });
     addEventListener('resize', scheduleThemeColor);
     addEventListener('hashchange', scheduleThemeColor);
-    // Sheets slide in with transitions; sample again once they settle.
-    document.addEventListener('transitionend', scheduleThemeColor, true);
+    addEventListener('popstate', scheduleThemeColor);
+    // Sheets slide in with transitions; sample again once one settles (not on every hover fade).
+    document.addEventListener('transitionend', function (e) {
+      if (e.propertyName === 'transform' || e.propertyName === 'translate') scheduleThemeColor();
+    }, true);
+    var ric = window.requestIdleCallback || function (fn) { return setTimeout(fn, 1); };
+    setInterval(function () {
+      if (document.visibilityState === 'visible') ric(reportThemeColor, { timeout: 1000 });
+    }, 3000);
   }
   if (document.documentElement) watchThemeColor();
   else document.addEventListener('DOMContentLoaded', watchThemeColor, { once: true });
