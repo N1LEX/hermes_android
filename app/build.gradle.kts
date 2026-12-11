@@ -14,7 +14,8 @@ val signingProps = Properties().apply {
 fun signingValue(key: String, env: String): String? =
     signingProps.getProperty(key) ?: System.getenv(env)
 
-val appVersionName = "1.0.0"
+// Tag v1.2.3 -> versionName 1.2.3; untagged builds are dev builds.
+val appVersionName = System.getenv("GITHUB_REF_NAME")?.removePrefix("v")?.takeIf { it.firstOrNull()?.isDigit() == true } ?: "0.1.0-dev"
 val appVersionCode = (System.getenv("VERSION_CODE") ?: "1").toInt()
 
 android {
