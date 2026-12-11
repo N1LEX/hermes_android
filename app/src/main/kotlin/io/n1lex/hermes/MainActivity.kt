@@ -204,7 +204,10 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
                         val barsBottom = WindowInsets.systemBars.getBottom(density)
                         val rowPx = if (terminalFocused) with(density) { TERMINAL_ROW_HEIGHT.roundToPx() } else 0
                         val coveredPx = (imeBottom - barsBottom).coerceAtLeast(0) + rowPx
-                        SideEffect { host?.keyboardInset(coveredPx / density.density) }
+                        SideEffect {
+                            host?.extraBottomCss = rowPx / density.density
+                            host?.keyboardInset(coveredPx / density.density)
+                        }
                         AndroidView(
                             // MATCH_PARENT is essential: with Compose's default WRAP_CONTENT the WebView sizes
                             // its initial containing block to the content, so the Webapp's html/body/#root

@@ -29,6 +29,7 @@ import android.widget.Toast
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
@@ -63,6 +64,8 @@ interface WebHostCallbacks {
  * else leaves the app (Custom Tabs / the matching app).
  */
 @SuppressLint("SetJavaScriptEnabled")
+private const val CURVE_SAMPLES = 20
+
 class HermesWebHost(
     private val context: Context,
     val origin: String,
@@ -114,6 +117,7 @@ class HermesWebHost(
             ViewCompat.onApplyWindowInsets(v, stripped)
             insets
         }
+        installImeAnimation()
         // Keep the renderer at foreground priority when the app is in the background, so an
         // answer that is still streaming can arrive and raise its notification.
         webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
@@ -170,12 +174,85 @@ class HermesWebHost(
     }
 
     private var lastKeyboardInset = -1f
+    private var imeAnimating = false
 
-    /** CSS px at the bottom of the WebView covered by the keyboard (and the terminal key row). */
+    /** CSS px of the terminal key row the shell shows above the keyboard. */
+    var extraBottomCss = 0f
+
+    /** CSS px at the bottom of the WebView covered by the keyboard (and the terminal key row).
+     *  Called by Compose on every inset change; ignored while an IME animation is being played by
+     *  the page itself (see [installImeAnimation]). */
     fun keyboardInset(cssPx: Float) {
+        if (imeAnimating) return
         if (kotlin.math.abs(cssPx - lastKeyboardInset) < 0.5f) return
         lastKeyboardInset = cssPx
         webView.evaluateJavascript("window.__hermesAndroidKeyboard && window.__hermesAndroidKeyboard($cssPx)", null)
+    }
+
+    private fun coveredCss(insets: WindowInsetsCompat): Float {
+        val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+        val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom
+        val css = (ime - bars).coerceAtLeast(0) / context.resources.displayMetrics.density
+        return if (css > 0f) css + extraBottomCss else extraBottomCss
+    }
+
+    /**
+     * Smooth keyboard: when the IME starts to animate, the page is told the end state once (one
+     * relayout) plus the animation's duration and curve, and plays the composer's slide itself with
+     * a compositor-driven Web Animation that follows the keyboard edge. Per-frame messages from
+     * native would each cost a relayout and arrive a frame or two late.
+     */
+    private fun installImeAnimation() {
+        ViewCompat.setWindowInsetsAnimationCallback(
+            webView,
+            object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                private var from = 0f
+
+                override fun onPrepare(animation: WindowInsetsAnimationCompat) {
+                    if (animation.typeMask and WindowInsetsCompat.Type.ime() == 0) return
+                    from = ViewCompat.getRootWindowInsets(webView)?.let(::coveredCss) ?: lastKeyboardInset.coerceAtLeast(0f)
+                }
+
+                override fun onStart(
+                    animation: WindowInsetsAnimationCompat,
+                    bounds: WindowInsetsAnimationCompat.BoundsCompat,
+                ): WindowInsetsAnimationCompat.BoundsCompat {
+                    if (animation.typeMask and WindowInsetsCompat.Type.ime() == 0) return bounds
+                    val to = ViewCompat.getRootWindowInsets(webView)?.let(::coveredCss) ?: return bounds
+                    if (kotlin.math.abs(to - from) < 1f) return bounds
+                    imeAnimating = true
+                    lastKeyboardInset = to
+                    val curve = org.json.JSONArray()
+                    val interp = animation.interpolator
+                    for (i in 0..CURVE_SAMPLES) {
+                        val t = i / CURVE_SAMPLES.toFloat()
+                        curve.put(((interp?.getInterpolation(t) ?: t) * 1000).toInt() / 1000.0)
+                    }
+                    // durationMillis is unscaled; the IME really runs at the developer-options animator scale.
+                    val scale = if (android.os.Build.VERSION.SDK_INT >= 33) android.animation.ValueAnimator.getDurationScale() else 1f
+                    val duration = (animation.durationMillis * scale).toLong()
+                    webView.evaluateJavascript(
+                        "window.__hermesAndroidKeyboardAnim && window.__hermesAndroidKeyboardAnim($from, $to, $duration, $curve, ${System.currentTimeMillis()})",
+                        null,
+                    )
+                    return bounds
+                }
+
+                override fun onProgress(
+                    insets: WindowInsetsCompat,
+                    running: MutableList<WindowInsetsAnimationCompat>,
+                ): WindowInsetsCompat = insets
+
+                override fun onEnd(animation: WindowInsetsAnimationCompat) {
+                    if (animation.typeMask and WindowInsetsCompat.Type.ime() == 0) return
+                    if (!imeAnimating) return
+                    imeAnimating = false
+                    val now = ViewCompat.getRootWindowInsets(webView)?.let(::coveredCss) ?: return
+                    lastKeyboardInset = -1f
+                    keyboardInset(now)
+                }
+            },
+        )
     }
 
     /** Presses a terminal key (Escape, Tab, Ctrl, Alt, Arrow…, Home, End, PageUp, PageDown). */

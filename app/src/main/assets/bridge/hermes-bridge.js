@@ -378,8 +378,19 @@
       });
     } catch (e) { /* keep the native viewport */ }
   }
+  var DOCK = '[data-slot="composer-dock"]';
+  var kbAnimTimer = 0;
+  function endComposerSlide() {
+    clearTimeout(kbAnimTimer);
+    var d = document.querySelector(DOCK);
+    var a = d && d.__hermesKbAnim;
+    if (a) { d.__hermesKbAnim = null; try { a.cancel(); } catch (e) { /* */ } }
+  }
   window.__hermesAndroidKeyboard = function (px) {
     px = Math.max(0, +px || 0);
+    // The new size and the end of a composer slide land in the same frame: the slid composer is
+    // exactly where the relaid-out one appears.
+    endComposerSlide();
     if (Math.abs(px - kbCovered) < 0.5) return;
     kbCovered = px;
     document.documentElement.style.setProperty('--hermes-android-keyboard', px + 'px');
@@ -405,6 +416,42 @@
       var se = document.scrollingElement;
       if (se && (se.scrollTop || se.scrollLeft)) { se.scrollTop = 0; se.scrollLeft = 0; }
     }, 180);
+  };
+
+  // Smooth keyboard. While the IME slides, the page keeps its current layout and only the docked
+  // composer moves, as a compositor-driven transform following the keyboard edge — no relayout, so
+  // nothing waits on the main thread. When the keyboard settles the shell sends the final size
+  // (__hermesAndroidKeyboard): one relayout, and the transform is dropped in the same frame.
+  window.__hermesAndroidKeyboardAnim = function (from, to, duration, curve, startedAt) {
+    endComposerSlide();
+    var el = document.querySelector(DOCK);
+    var r = el && el.getBoundingClientRect();
+    // Only a composer docked at the bottom of the app follows the keyboard edge; anything else just
+    // gets the final size now.
+    if (!el || !el.animate || !curve || curve.length < 2 || !(duration > 0) || !r.height ||
+        r.bottom < innerHeight - from - 140) {
+      window.__hermesAndroidKeyboard(to);
+      return;
+    }
+    var delta = to - from;
+    var frames = curve.map(function (v, i) {
+      return { offset: i / (curve.length - 1), transform: 'translateY(' + (-delta * v).toFixed(1) + 'px)' };
+    });
+    var late = startedAt ? Math.max(0, Math.min(duration, Date.now() - startedAt)) : 16;
+    try {
+      var anim = el.animate(frames, { duration: duration, easing: 'linear', fill: 'forwards' });
+      // Pin it to the keyboard's clock: the IME started at startedAt (wall clock, shared by Kotlin
+      // and JS); this message may arrive a little later.
+      if (document.timeline && document.timeline.currentTime != null) {
+        anim.startTime = document.timeline.currentTime - late;
+      }
+      el.__hermesKbAnim = anim;
+    } catch (e) {
+      window.__hermesAndroidKeyboard(to);
+      return;
+    }
+    // The shell's end-of-animation message normally applies the size; this is the fallback.
+    kbAnimTimer = setTimeout(function () { window.__hermesAndroidKeyboard(to); }, duration - late + 250);
   };
 
   window.__hermesAndroidReceive = function (msg) {
