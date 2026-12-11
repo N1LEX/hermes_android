@@ -19,8 +19,17 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.widget.Toast
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.getValue
@@ -45,6 +54,12 @@ import io.n1lex.hermes.ui.ConnectScreen
 import io.n1lex.hermes.ui.ErrorScreen
 import io.n1lex.hermes.ui.HermesTheme
 import io.n1lex.hermes.ui.LoadingScreen
+import io.n1lex.hermes.notify.HermesNotifications
+import io.n1lex.hermes.service.TurnKeepAliveService
+import io.n1lex.hermes.share.ShareReader
+import io.n1lex.hermes.ui.TerminalKeyRow
+import io.n1lex.hermes.update.AvailableUpdate
+import io.n1lex.hermes.update.UpdateChecker
 import io.n1lex.hermes.web.HermesWebHost
 import io.n1lex.hermes.web.WebHostCallbacks
 import kotlinx.coroutines.launch
@@ -57,6 +72,10 @@ private sealed interface Screen {
     data class Error(val title: String, val message: String) : Screen
 }
 
+private const val KEY_NOTIF_ASKED = "notifications_asked"
+/** The title's ● can blink away during an attention flash; treat it as running this long after. */
+private const val WORKING_GRACE_MS = 8_000L
+
 /** Oldest WebView major the Desktop v1.0.0 renderer is comfortable on (anchor positioning, :has). */
 private const val MIN_WEBVIEW_MAJOR = 125
 
@@ -68,6 +87,20 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
     private var barColor by mutableIntStateOf(0xFF0A0A1A.toInt())
     private var lastUrl = ""
     private var ready = false
+
+    private var terminalFocused by mutableStateOf(false)
+    private var stickyCtrl by mutableStateOf(false)
+    private var stickyAlt by mutableStateOf(false)
+    private var update by mutableStateOf<AvailableUpdate?>(null)
+
+    /** Last time the page title carried the "turn running" mark (●), on the monotonic clock. */
+    private var workingSeenAt = 0L
+    private var inBackground = false
+    private val main = Handler(Looper.getMainLooper())
+    private val workCheck = Runnable { checkKeepAlive() }
+
+    /** Actions that need the WebView host, kept until it exists (cold start from a share or a tap). */
+    private val pendingHostActions = mutableListOf<(HermesWebHost) -> Unit>()
 
     private var pendingFiles: ValueCallback<Array<Uri>>? = null
     private var cameraOutput: Uri? = null
@@ -104,12 +137,24 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
         if (allowed.isEmpty()) request.deny() else request.grant(allowed.toTypedArray())
     }
 
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        notifPrefs().edit().putBoolean(KEY_NOTIF_ASKED, true).apply()
+        host?.answerNotificationPermission(currentNotificationPermission())
+    }
+
+    private fun notifPrefs() = getSharedPreferences("shell", MODE_PRIVATE)
+
+    private fun currentNotificationPermission() =
+        HermesNotifications.webPermission(this, notifPrefs().getBoolean(KEY_NOTIF_ASKED, false))
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val splash = installSplashScreen()
         splash.setKeepOnScreenCondition { !ready }
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         machines = MachineStore(applicationContext)
+        HermesNotifications.ensureChannels(this)
+        handleIntent(intent)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -129,7 +174,9 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
                         onConnect = ::connect,
                     )
                     is Screen.Error -> ErrorScreen(s.title, s.message, onRetry = ::retry, onChangeMachine = ::changeMachine)
-                    Screen.Web -> Box(Modifier.fillMaxSize().background(Color(barColor))) {
+                    Screen.Web -> Column(
+                        Modifier.fillMaxSize().background(Color(barColor)).windowInsetsPadding(WindowInsets.safeDrawing),
+                    ) {
                         AndroidView(
                             // MATCH_PARENT is essential: with Compose's default WRAP_CONTENT the WebView sizes
                             // its initial containing block to the content, so the Webapp's html/body/#root
@@ -143,9 +190,31 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
                                     )
                                 }
                             },
-                            modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
+                            modifier = Modifier.fillMaxWidth().weight(1f),
                         )
+                        if (terminalFocused) {
+                            TerminalKeyRow(stickyCtrl, stickyAlt) { key -> host?.terminalKey(key) }
+                        }
                     }
+                }
+                update?.let { u ->
+                    AlertDialog(
+                        onDismissRequest = { update = null },
+                        title = { Text("Доступна версия ${u.version}") },
+                        text = { Text("Сейчас установлена ${BuildConfig.VERSION_NAME}. Скачать новый APK и установить поверх?") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                update = null
+                                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl))) }
+                            }) { Text("Скачать") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                UpdateChecker.snooze(this@MainActivity, u.version)
+                                update = null
+                            }) { Text("Позже") }
+                        },
+                    )
                 }
             }
         }
@@ -196,11 +265,63 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
         val existing = host
         if (existing == null || existing.origin != origin) {
             existing?.destroy()
-            host = HermesWebHost(this, origin, this).also { it.load() }
+            host = HermesWebHost(this, origin, this, currentNotificationPermission()).also { it.load() }
         } else {
             existing.reload()
         }
         screen = Screen.Web
+        host?.let { h -> pendingHostActions.toList().also { pendingHostActions.clear() }.forEach { it(h) } }
+        askNotificationsOnce()
+        lifecycleScope.launch { UpdateChecker.check(this@MainActivity)?.let { update = it } }
+    }
+
+    /** First web launch on Android 13+: ask for notifications so "done / needs approval" can reach the
+     *  user. The Webapp's own Settings → Notifications can ask again later. */
+    private fun askNotificationsOnce() {
+        if (android.os.Build.VERSION.SDK_INT < 33 || HermesNotifications.granted(this)) return
+        if (notifPrefs().getBoolean(KEY_NOTIF_ASKED, false)) return
+        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    // ---- intents: shares and notification taps --------------------------------------------------
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun withHost(action: (HermesWebHost) -> Unit) {
+        val h = host
+        if (h != null && screen == Screen.Web) action(h) else pendingHostActions += action
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        intent ?: return
+        val sessionId = intent.getStringExtra(HermesNotifications.EXTRA_SESSION_ID)
+        val pageId = intent.getStringExtra(HermesNotifications.EXTRA_NOTIFY_ID)
+        if (sessionId != null || pageId != null) {
+            val owner = intent.getStringExtra(HermesNotifications.EXTRA_OWNER)
+            intent.removeExtra(HermesNotifications.EXTRA_SESSION_ID)
+            intent.removeExtra(HermesNotifications.EXTRA_NOTIFY_ID)
+            withHost { it.notificationClicked(pageId.orEmpty(), sessionId.orEmpty(), owner) }
+            return
+        }
+        if (ShareReader.isShare(intent)) {
+            val shareIntent = Intent(intent)
+            intent.action = Intent.ACTION_MAIN // a recreated activity must not share twice
+            lifecycleScope.launch {
+                val content = ShareReader.read(this@MainActivity, shareIntent)
+                if (content.skipped.isNotEmpty()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Пропущено (больше 16 МБ или не читается): ${content.skipped.joinToString()}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                if (!content.isEmpty) withHost { it.deliver(content.toJson()) }
+            }
+        }
     }
 
     private fun retry() {
@@ -290,6 +411,72 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
         pendingPermission?.deny()
         pendingPermission = request
         permissionLauncher.launch(needed.toTypedArray())
+    }
+
+    override fun onNotify(id: String, title: String, body: String, tag: String, sessionId: String, ownerJson: String?) {
+        HermesNotifications.show(this, id, title, body, tag, sessionId, ownerJson)
+    }
+
+    override fun onNotifyClose(tag: String) = HermesNotifications.cancel(this, tag)
+
+    override fun onNotificationPermissionRequest() {
+        val h = host ?: return
+        when {
+            HermesNotifications.granted(this) -> h.answerNotificationPermission("granted")
+            android.os.Build.VERSION.SDK_INT >= 33 -> notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            else -> h.answerNotificationPermission(currentNotificationPermission())
+        }
+    }
+
+    override fun onTitle(title: String) {
+        if (title.contains('●')) workingSeenAt = SystemClock.elapsedRealtime()
+        if (inBackground) {
+            main.removeCallbacks(workCheck)
+            main.postDelayed(workCheck, WORKING_GRACE_MS)
+        }
+    }
+
+    override fun onTerminalFocus(focused: Boolean) {
+        terminalFocused = focused
+        if (!focused) {
+            stickyCtrl = false
+            stickyAlt = false
+        }
+    }
+
+    override fun onTerminalSticky(ctrl: Boolean, alt: Boolean) {
+        stickyCtrl = ctrl
+        stickyAlt = alt
+    }
+
+    override fun onShareResult(ok: Boolean) {
+        if (!ok) Toast.makeText(this, "Не получилось вставить в чат: откройте чат и поделитесь ещё раз", Toast.LENGTH_LONG).show()
+    }
+
+    // ---- background keep-alive ------------------------------------------------------------------
+
+    private fun isWorking() = SystemClock.elapsedRealtime() - workingSeenAt < WORKING_GRACE_MS
+
+    private fun checkKeepAlive() {
+        if (inBackground && !isWorking()) TurnKeepAliveService.stop(this)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        inBackground = true
+        // Started here, while the activity still counts as foreground: Android refuses a foreground
+        // service started from the background.
+        if (screen == Screen.Web && isWorking()) {
+            TurnKeepAliveService.start(this)
+            main.postDelayed(workCheck, WORKING_GRACE_MS)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        inBackground = false
+        main.removeCallbacks(workCheck)
+        TurnKeepAliveService.stop(this)
     }
 
     // ---- lifecycle ----------------------------------------------------------------------------

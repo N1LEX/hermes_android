@@ -41,6 +41,16 @@ interface WebHostCallbacks {
     fun onRendererGone()
     fun onShowFileChooser(callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams): Boolean
     fun onPermissionRequest(request: PermissionRequest)
+    /** The page wants to show an OS notification. */
+    fun onNotify(id: String, title: String, body: String, tag: String, sessionId: String, ownerJson: String?)
+    fun onNotifyClose(tag: String)
+    /** `Notification.requestPermission()` from the page; answer with [HermesWebHost.answerNotificationPermission]. */
+    fun onNotificationPermissionRequest()
+    /** The page title, which carries the Webapp's status marks (● a turn runs, ⚠ needs the user). */
+    fun onTitle(title: String)
+    fun onTerminalFocus(focused: Boolean)
+    fun onTerminalSticky(ctrl: Boolean, alt: Boolean)
+    fun onShareResult(ok: Boolean)
 }
 
 /**
@@ -54,9 +64,13 @@ class HermesWebHost(
     private val context: Context,
     val origin: String,
     private val callbacks: WebHostCallbacks,
+    /** `Notification.permission` the page starts with: granted | default | denied. */
+    private val initialNotificationPermission: String,
 ) {
     private val originUri: Uri = Uri.parse(origin)
     val webView: WebView = WebView(context)
+    private var bridgeReady = false
+    private val queued = mutableListOf<JSONObject>()
 
     init {
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
@@ -85,6 +99,9 @@ class HermesWebHost(
         }
         webView.setBackgroundColor(android.graphics.Color.parseColor("#0A0A1A"))
         webView.overScrollMode = WebView.OVER_SCROLL_NEVER
+        // Keep the renderer at foreground priority when the app is in the background, so an
+        // answer that is still streaming can arrive and raise its notification.
+        webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         installBridge()
         webView.webViewClient = Client()
         webView.webChromeClient = Chrome()
@@ -93,9 +110,16 @@ class HermesWebHost(
         }
     }
 
-    fun load(path: String = "/") = webView.loadUrl(origin + path)
+    // A (re)load replaces the document; messages wait for the new page's bridge `ready`.
+    fun load(path: String = "/") {
+        bridgeReady = false
+        webView.loadUrl(origin + path)
+    }
 
-    fun reload() = webView.reload()
+    fun reload() {
+        bridgeReady = false
+        webView.reload()
+    }
 
     /** Android back: close an open dialog/sheet/menu first (Esc, as the Webapp expects), then walk
      *  the page history, then give up so the Activity can move to the background. */
@@ -108,6 +132,29 @@ class HermesWebHost(
                 else -> onUnhandled()
             }
         }
+    }
+
+    /** Calls `window.__hermesAndroidReceive(msg)` in the page, once its bridge has loaded. */
+    fun deliver(msg: JSONObject) {
+        if (!bridgeReady) {
+            queued += msg
+            return
+        }
+        webView.evaluateJavascript("window.__hermesAndroidReceive && window.__hermesAndroidReceive($msg)", null)
+    }
+
+    fun answerNotificationPermission(permission: String) =
+        deliver(JSONObject().put("type", "notifyPermission").put("permission", permission))
+
+    fun notificationClicked(pageId: String, sessionId: String, ownerJson: String?) {
+        val msg = JSONObject().put("type", "notifyClick").put("id", pageId).put("sessionId", sessionId)
+        ownerJson?.let { runCatching { msg.put("owner", JSONObject(it)) } }
+        deliver(msg)
+    }
+
+    /** Presses a terminal key (Escape, Tab, Ctrl, Alt, Arrow…, Home, End, PageUp, PageDown). */
+    fun terminalKey(name: String) {
+        webView.evaluateJavascript("window.__hermesAndroidKey && window.__hermesAndroidKey(${JSONObject.quote(name)})", null)
     }
 
     fun destroy() {
@@ -130,14 +177,30 @@ class HermesWebHost(
     }
 
     private fun bridgeScript(): String =
-        context.assets.open("bridge/hermes-bridge.js").bufferedReader().use { it.readText() }
+        "window.__HERMES_ANDROID_NOTIF__=${JSONObject.quote(initialNotificationPermission)};\n" +
+            context.assets.open("bridge/hermes-bridge.js").bufferedReader().use { it.readText() }
 
     private fun onBridgeMessage(raw: String) {
         val msg = runCatching { JSONObject(raw) }.getOrNull() ?: return
         when (msg.optString("type")) {
+            "ready" -> {
+                bridgeReady = true
+                val pending = queued.toList()
+                queued.clear()
+                pending.forEach(::deliver)
+            }
             "themeColor" -> parseCssColor(msg.optString("color"))?.let(callbacks::onThemeColor)
             "blob" -> saveBlob(msg.optString("filename"), msg.optString("mime"), msg.optString("data"))
             "blobError" -> toast("Не удалось сохранить файл: ${msg.optString("message")}")
+            "notify" -> callbacks.onNotify(
+                msg.optString("id"), msg.optString("title", "Hermes"), msg.optString("body"), msg.optString("tag"),
+                msg.optString("sessionId"), msg.optJSONObject("owner")?.toString(),
+            )
+            "notifyClose" -> callbacks.onNotifyClose(msg.optString("tag"))
+            "notifyPermission" -> callbacks.onNotificationPermissionRequest()
+            "terminalFocus" -> callbacks.onTerminalFocus(msg.optBoolean("focused"))
+            "terminalSticky" -> callbacks.onTerminalSticky(msg.optBoolean("ctrl"), msg.optBoolean("alt"))
+            "shareResult" -> callbacks.onShareResult(msg.optBoolean("ok"))
         }
     }
 
@@ -221,6 +284,10 @@ class HermesWebHost(
 
         override fun onPermissionRequest(request: PermissionRequest) {
             if (sameOrigin(request.origin)) callbacks.onPermissionRequest(request) else request.deny()
+        }
+
+        override fun onReceivedTitle(view: WebView, title: String?) {
+            callbacks.onTitle(title.orEmpty())
         }
 
         override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {

@@ -97,4 +97,239 @@
   }
   if (document.documentElement) installFixes();
   else document.addEventListener('DOMContentLoaded', installFixes, { once: true });
+
+  // ---- Bridge 1: notifications ---------------------------------------------------------------
+  // WebView has neither the Notification API nor ServiceWorkerRegistration.showNotification. The
+  // Webapp (src/lib/browser-notifications.ts) shows its OS notifications through one of the two, so
+  // both are routed to the shell, which posts them with NotificationManager. A tap comes back as
+  // the same `hermes:focus-session` message the Webapp's notification worker would send.
+  // `__HERMES_ANDROID_NOTIF__` is prepended by the shell: granted | default | denied.
+  var notifPermission = window.__HERMES_ANDROID_NOTIF__ || 'default';
+  var notifSeq = 0;
+  var notifInstances = {};
+  function postNotification(title, options, id) {
+    options = options || {};
+    var data = options.data || {};
+    send({ type: 'notify', id: id, title: String(title || 'Hermes'), body: String(options.body || ''),
+           tag: String(options.tag || ''), sessionId: data.focusSessionId || '', owner: data.focusOwner || null });
+  }
+  function HermesNotification(title, options) {
+    if (!(this instanceof HermesNotification)) throw new TypeError("Failed to construct 'Notification'");
+    this.title = String(title);
+    this.body = (options && options.body) || '';
+    this.tag = (options && options.tag) || '';
+    this.data = (options && options.data) || null;
+    this.onclick = null; this.onclose = null; this.onshow = null; this.onerror = null;
+    if (notifPermission !== 'granted') throw new TypeError('Notification permission not granted');
+    var id = 'n' + (++notifSeq);
+    notifInstances[id] = this;
+    this.__id = id;
+    postNotification(title, options, id);
+  }
+  HermesNotification.prototype.close = function () {
+    delete notifInstances[this.__id];
+    send({ type: 'notifyClose', tag: this.tag || '' });
+  };
+  HermesNotification.prototype.addEventListener = function (type, fn) { this['on' + type] = fn; };
+  Object.defineProperty(HermesNotification, 'permission', { get: function () { return notifPermission; } });
+  HermesNotification.maxActions = 0;
+  var pendingPermission = [];
+  HermesNotification.requestPermission = function (cb) {
+    return new Promise(function (resolve) {
+      if (notifPermission !== 'default') { if (cb) cb(notifPermission); resolve(notifPermission); return; }
+      pendingPermission.push(function (p) { if (cb) cb(p); resolve(p); });
+      send({ type: 'notifyPermission' });
+    });
+  };
+  try {
+    Object.defineProperty(window, 'Notification', { value: HermesNotification, configurable: true, writable: true });
+  } catch (e) { window.Notification = HermesNotification; }
+  if (window.ServiceWorkerRegistration) {
+    ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
+      if (notifPermission !== 'granted') return Promise.reject(new TypeError('No notification permission'));
+      postNotification(title, options, '');
+      return Promise.resolve();
+    };
+    ServiceWorkerRegistration.prototype.getNotifications = function () { return Promise.resolve([]); };
+  }
+
+  // Waits until the Webapp shell is mounted (its listeners exist), then runs fn.
+  function whenAppReady(fn) {
+    var tries = 0;
+    (function poll() {
+      if (document.querySelector('[data-slot="sidebar-wrapper"]') || ++tries > 60) fn();
+      else setTimeout(poll, 500);
+    })();
+  }
+
+  function focusSession(sessionId, owner) {
+    if (!sessionId) return;
+    whenAppReady(function () {
+      var data = { type: 'hermes:focus-session', sessionId: sessionId };
+      if (owner) data.owner = owner;
+      try {
+        if (navigator.serviceWorker) navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: data }));
+      } catch (e) { /* ignore */ }
+    });
+  }
+
+  // ---- Bridge 10: share to Hermes ------------------------------------------------------------
+  function composerEditor() {
+    return document.querySelector('[data-slot="composer-rich-input"] [contenteditable="true"]') ||
+      document.querySelector('[data-slot="composer-rich-input"]') ||
+      document.querySelector('[contenteditable="true"]') || document.querySelector('textarea');
+  }
+  function insertText(text) {
+    var editor = composerEditor();
+    if (!editor) return false;
+    editor.focus();
+    var before = editor.innerText || editor.value || '';
+    try {
+      var dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    } catch (e) { /* fall through */ }
+    var after = editor.innerText || editor.value || '';
+    if (after === before) document.execCommand('insertText', false, text);
+    return true;
+  }
+  function b64ToFile(f) {
+    var bin = atob(f.data), bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new File([bytes], f.name || 'shared', { type: f.mime || 'application/octet-stream' });
+  }
+  function dropFiles(files) {
+    var target = document.querySelector('[data-slot="composer-bounds"]');
+    if (!target || !files.length) return false;
+    var dt = new DataTransfer();
+    files.forEach(function (f) { dt.items.add(f); });
+    var r = target.getBoundingClientRect();
+    var at = { bubbles: true, cancelable: true, composed: true, dataTransfer: dt,
+               clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    target.dispatchEvent(new DragEvent('dragenter', at));
+    target.dispatchEvent(new DragEvent('dragover', at));
+    target.dispatchEvent(new DragEvent('drop', at));
+    return true;
+  }
+  function share(payload) {
+    whenAppReady(function () {
+      var tries = 0;
+      (function attempt() {
+        // The composer lives on the chat surface; bring a page overlay back to the chat first.
+        if (!document.querySelector('[data-slot="composer-bounds"]')) {
+          if (tries === 0 && location.hash && location.hash !== '#/') location.hash = '#/';
+          if (++tries < 20) { setTimeout(attempt, 300); return; }
+        }
+        var files = (payload.files || []).map(b64ToFile);
+        var ok = true;
+        if (files.length) ok = dropFiles(files) && ok;
+        if (payload.text) ok = insertText(payload.text) && ok;
+        send({ type: 'shareResult', ok: ok });
+      })();
+    });
+  }
+
+  // ---- Bridge 11: terminal keys --------------------------------------------------------------
+  // The shell shows Esc/Tab/Ctrl/Alt/arrows above the keyboard while an xterm has focus and calls
+  // __hermesAndroidKey. Ctrl/Alt are sticky for the next key, typed or from the row.
+  var TERM_SELECTOR = '.xterm-helper-textarea';
+  var sticky = { ctrl: false, alt: false };
+  var KEYS = {
+    Escape: 27, Tab: 9, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+    Home: 36, End: 35, PageUp: 33, PageDown: 34
+  };
+  function termTarget() {
+    var a = document.activeElement;
+    return a && a.matches && a.matches(TERM_SELECTOR) ? a : null;
+  }
+  function reportTerminalFocus() {
+    send({ type: 'terminalFocus', focused: !!termTarget() });
+  }
+  document.addEventListener('focusin', reportTerminalFocus, true);
+  document.addEventListener('focusout', function () { setTimeout(reportTerminalFocus, 0); }, true);
+  function setSticky(name, on) {
+    sticky[name] = on;
+    send({ type: 'terminalSticky', ctrl: sticky.ctrl, alt: sticky.alt });
+  }
+  function keyFor(ch) {
+    var upper = ch.toUpperCase();
+    var code = /[A-Z]/.test(upper) ? 'Key' + upper : (/[0-9]/.test(ch) ? 'Digit' + ch : '');
+    var keyCode = /[A-Z0-9]/.test(upper) ? upper.charCodeAt(0) : ({ '[': 219, ']': 221, '\\': 220, ' ': 32 })[ch] || 0;
+    return { key: ch, code: code, keyCode: keyCode };
+  }
+  function pressOn(target, k, mods) {
+    var init = { key: k.key, code: k.code || k.key, keyCode: k.keyCode, which: k.keyCode, bubbles: true,
+                 cancelable: true, ctrlKey: !!mods.ctrl, altKey: !!mods.alt };
+    target.dispatchEvent(new KeyboardEvent('keydown', init));
+    target.dispatchEvent(new KeyboardEvent('keyup', init));
+  }
+  function consumeSticky() {
+    var mods = { ctrl: sticky.ctrl, alt: sticky.alt };
+    if (sticky.ctrl || sticky.alt) { sticky.ctrl = false; sticky.alt = false;
+      send({ type: 'terminalSticky', ctrl: false, alt: false }); }
+    return mods;
+  }
+  window.__hermesAndroidKey = function (name) {
+    var target = termTarget();
+    if (!target) return 'nofocus';
+    if (name === 'Ctrl') { setSticky('ctrl', !sticky.ctrl); return 'sticky'; }
+    if (name === 'Alt') { setSticky('alt', !sticky.alt); return 'sticky'; }
+    var code = KEYS[name];
+    if (!code) return 'unknown';
+    pressOn(target, { key: name, code: name, keyCode: code }, consumeSticky());
+    return 'ok';
+  };
+  // A typed character while Ctrl/Alt is armed becomes that chord instead of text. Covers key events
+  // (hardware keyboards) and IME text input (soft keyboards), stopped in the capture phase before
+  // xterm's own listeners on the textarea see them.
+  function armed() { return sticky.ctrl || sticky.alt; }
+  document.addEventListener('keydown', function (e) {
+    if (!armed() || !e.isTrusted || e.ctrlKey || e.altKey || !termTarget() || !e.key || e.key.length !== 1) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    pressOn(termTarget(), keyFor(e.key), consumeSticky());
+  }, true);
+  // After a chord built from IME text, the rest of that input burst (the composition commit, the
+  // `input` that follows) must not reach xterm as text too.
+  var swallowUntil = 0;
+  ['beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend'].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      var target = termTarget();
+      if (!target || e.target !== target) return;
+      var swallowing = Date.now() < swallowUntil;
+      if (!armed() && !swallowing) return;
+      e.stopImmediatePropagation();
+      if (e.cancelable) e.preventDefault();
+      if (swallowing && !armed()) { setTimeout(function () { target.value = ''; }, 0); return; }
+      var data = e.data || '';
+      // A plain insertText beforeinput is cancelable: once cancelled no `input` follows, so it has to
+      // be handled here. Compositions finish with compositionend / a non-composition input.
+      var done = (type === 'beforeinput' && e.inputType === 'insertText') ||
+        (type === 'input' && e.inputType !== 'insertCompositionText') || type === 'compositionend';
+      if (done && data) {
+        var ch = data.slice(-1);
+        swallowUntil = Date.now() + 150;
+        setTimeout(function () { target.value = ''; }, 0);
+        pressOn(target, keyFor(ch), consumeSticky());
+      }
+    }, true);
+  });
+
+  // ---- Native → page --------------------------------------------------------------------------
+  window.__hermesAndroidReceive = function (msg) {
+    switch (msg && msg.type) {
+      case 'notifyPermission':
+        notifPermission = msg.permission;
+        var waiting = pendingPermission; pendingPermission = [];
+        waiting.forEach(function (fn) { fn(notifPermission); });
+        break;
+      case 'notifyClick':
+        var inst = msg.id && notifInstances[msg.id];
+        if (inst && typeof inst.onclick === 'function') { try { inst.onclick({ target: inst }); } catch (e) { /* */ } }
+        else focusSession(msg.sessionId, msg.owner);
+        break;
+      case 'share':
+        share(msg);
+        break;
+    }
+  };
 })();
