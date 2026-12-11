@@ -19,6 +19,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
@@ -85,6 +88,7 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
 
     private var screen by mutableStateOf<Screen>(Screen.Loading("Запуск…"))
     private var barColor by mutableIntStateOf(0xFF0A0A1A.toInt())
+    private var navBarColor by mutableIntStateOf(0xFF0A0A1A.toInt())
     private var lastUrl = ""
     private var ready = false
 
@@ -175,7 +179,14 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
                     )
                     is Screen.Error -> ErrorScreen(s.title, s.message, onRetry = ::retry, onChangeMachine = ::changeMachine)
                     Screen.Web -> Column(
-                        Modifier.fillMaxSize().background(Color(barColor)).windowInsetsPadding(WindowInsets.safeDrawing),
+                        Modifier
+                            .fillMaxSize()
+                            // Insets show the top colour above the page and the bottom one below it.
+                            .drawBehind {
+                                drawRect(Color(barColor), size = Size(size.width, size.height / 2))
+                                drawRect(Color(navBarColor), topLeft = Offset(0f, size.height / 2), size = Size(size.width, size.height / 2))
+                            }
+                            .windowInsetsPadding(WindowInsets.safeDrawing),
                     ) {
                         AndroidView(
                             // MATCH_PARENT is essential: with Compose's default WRAP_CONTENT the WebView sizes
@@ -347,12 +358,12 @@ class MainActivity : ComponentActivity(), WebHostCallbacks {
 
     // ---- WebHostCallbacks ---------------------------------------------------------------------
 
-    override fun onThemeColor(color: Int) {
-        barColor = color
-        val light = ColorUtils.calculateLuminance(color) > 0.5
+    override fun onThemeColor(top: Int, bottom: Int) {
+        barColor = top
+        navBarColor = bottom
         WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = light
-            isAppearanceLightNavigationBars = light
+            isAppearanceLightStatusBars = ColorUtils.calculateLuminance(top) > 0.5
+            isAppearanceLightNavigationBars = ColorUtils.calculateLuminance(bottom) > 0.5
         }
     }
 

@@ -12,24 +12,63 @@
     try { port.postMessage(JSON.stringify(msg)); } catch (e) { /* shell gone */ }
   }
 
-  // Bridge 8: system bar colour follows <meta name="theme-color"> (the redesign sets it from the canvas).
-  var lastColor = null;
-  function reportThemeColor() {
+  // Bridge 8: system bars blend into the page. The status bar takes the colour actually painted at
+  // the top edge of the page (the chat bar, a page header, an open sheet), the navigation bar the one
+  // at the bottom edge; <meta name="theme-color"> / the canvas is the fallback.
+  var lastBars = '';
+  function opaqueBackground(el) {
+    for (; el && el.nodeType === 1; el = el.parentElement) {
+      var c = getComputedStyle(el).backgroundColor;
+      var m = c && c.match(/rgba?\(([^)]+)\)/);
+      if (!m) continue;
+      var p = m[1].split(/[\s,\/]+/).filter(Boolean);
+      var a = p.length > 3 ? parseFloat(p[3]) : 1;
+      if (a >= 0.6) return c;
+    }
+    return null;
+  }
+  function fallbackColor() {
     var meta = document.querySelector('meta[name="theme-color"]');
     var color = meta && meta.getAttribute('content');
     if (!color) {
-      try { color = getComputedStyle(document.documentElement).backgroundColor; } catch (e) { color = null; }
+      try { color = getComputedStyle(document.body || document.documentElement).backgroundColor; } catch (e) { color = null; }
     }
-    if (color && color !== lastColor) {
-      lastColor = color;
-      send({ type: 'themeColor', color: color });
+    return color;
+  }
+  function edgeColor(y) {
+    if (!document.body) return null;
+    var xs = [innerWidth / 2, innerWidth - 4, 4];
+    for (var i = 0; i < xs.length; i++) {
+      var c = opaqueBackground(document.elementFromPoint(xs[i], y));
+      if (c) return c;
     }
+    return null;
+  }
+  function reportThemeColor() {
+    var fb = fallbackColor();
+    var top = edgeColor(1) || fb;
+    var bottom = edgeColor(innerHeight - 2) || fb;
+    if (!top || !bottom) return;
+    var key = top + '|' + bottom;
+    if (key === lastBars) return;
+    lastBars = key;
+    send({ type: 'themeColor', color: top, bottom: bottom });
+  }
+  var barTimer = 0;
+  function scheduleThemeColor() {
+    if (barTimer) return;
+    barTimer = setTimeout(function () { barTimer = 0; reportThemeColor(); }, 120);
   }
   function watchThemeColor() {
-    reportThemeColor();
-    new MutationObserver(reportThemeColor).observe(document.documentElement, {
-      subtree: true, childList: true, attributes: true, attributeFilter: ['content', 'class', 'data-theme', 'style']
+    scheduleThemeColor();
+    new MutationObserver(scheduleThemeColor).observe(document.documentElement, {
+      subtree: true, childList: true, attributes: true,
+      attributeFilter: ['content', 'class', 'data-theme', 'data-hermes-mode', 'data-portal-sheet', 'style', 'open']
     });
+    addEventListener('resize', scheduleThemeColor);
+    addEventListener('hashchange', scheduleThemeColor);
+    // Sheets slide in with transitions; sample again once they settle.
+    document.addEventListener('transitionend', scheduleThemeColor, true);
   }
   if (document.documentElement) watchThemeColor();
   else document.addEventListener('DOMContentLoaded', watchThemeColor, { once: true });

@@ -36,7 +36,8 @@ import org.json.JSONObject
 
 /** What the Activity does for the WebView: OS dialogs, permissions and screen switches. */
 interface WebHostCallbacks {
-    fun onThemeColor(color: Int)
+    /** Colours painted at the page's top and bottom edges, for the status and navigation bars. */
+    fun onThemeColor(top: Int, bottom: Int)
     fun onMainFrameError(title: String, message: String)
     fun onRendererGone()
     fun onShowFileChooser(callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams): Boolean
@@ -189,7 +190,9 @@ class HermesWebHost(
                 queued.clear()
                 pending.forEach(::deliver)
             }
-            "themeColor" -> parseCssColor(msg.optString("color"))?.let(callbacks::onThemeColor)
+            "themeColor" -> parseCssColor(msg.optString("color"))?.let { top ->
+                callbacks.onThemeColor(top, parseCssColor(msg.optString("bottom")) ?: top)
+            }
             "blob" -> saveBlob(msg.optString("filename"), msg.optString("mime"), msg.optString("data"))
             "blobError" -> toast("Не удалось сохранить файл: ${msg.optString("message")}")
             "notify" -> callbacks.onNotify(
