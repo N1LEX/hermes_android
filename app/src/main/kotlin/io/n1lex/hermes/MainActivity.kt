@@ -1,0 +1,315 @@
+package io.n1lex.hermes
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import android.provider.MediaStore
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.graphics.ColorUtils
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.WindowCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.webkit.WebViewCompat
+import io.n1lex.hermes.data.MachineStore
+import io.n1lex.hermes.data.ProbeResult
+import io.n1lex.hermes.data.normalizeMachineUrl
+import io.n1lex.hermes.data.probeMachine
+import io.n1lex.hermes.ui.ConnectScreen
+import io.n1lex.hermes.ui.ErrorScreen
+import io.n1lex.hermes.ui.HermesTheme
+import io.n1lex.hermes.ui.LoadingScreen
+import io.n1lex.hermes.web.HermesWebHost
+import io.n1lex.hermes.web.WebHostCallbacks
+import kotlinx.coroutines.launch
+import java.io.File
+
+private sealed interface Screen {
+    data class Loading(val label: String) : Screen
+    data class Connect(val error: String? = null, val busy: Boolean = false) : Screen
+    data object Web : Screen
+    data class Error(val title: String, val message: String) : Screen
+}
+
+/** Oldest WebView major the Desktop v1.0.0 renderer is comfortable on (anchor positioning, :has). */
+private const val MIN_WEBVIEW_MAJOR = 125
+
+class MainActivity : ComponentActivity(), WebHostCallbacks {
+    private lateinit var machines: MachineStore
+    private var host: HermesWebHost? = null
+
+    private var screen by mutableStateOf<Screen>(Screen.Loading("Запуск…"))
+    private var barColor by mutableIntStateOf(0xFF0A0A1A.toInt())
+    private var lastUrl = ""
+    private var ready = false
+
+    private var pendingFiles: ValueCallback<Array<Uri>>? = null
+    private var cameraOutput: Uri? = null
+    private var pendingPermission: PermissionRequest? = null
+
+    private val fileChooser = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val callback = pendingFiles ?: return@registerForActivityResult
+        pendingFiles = null
+        val data = result.data
+        val uris: Array<Uri>? = if (result.resultCode != Activity.RESULT_OK) {
+            null
+        } else {
+            val picked = buildList {
+                data?.clipData?.let { clip -> for (i in 0 until clip.itemCount) add(clip.getItemAt(i).uri) }
+                data?.data?.let { if (!contains(it)) add(it) }
+            }
+            when {
+                picked.isNotEmpty() -> picked.toTypedArray()
+                cameraOutput != null -> arrayOf(cameraOutput!!)
+                else -> null
+            }
+        }
+        cameraOutput = null
+        callback.onReceiveValue(uris)
+    }
+
+    private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        val request = pendingPermission ?: return@registerForActivityResult
+        pendingPermission = null
+        val allowed = request.resources.filter { res ->
+            val perm = permissionFor(res)
+            perm == null || granted[perm] == true || hasPermission(perm)
+        }
+        if (allowed.isEmpty()) request.deny() else request.grant(allowed.toTypedArray())
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val splash = installSplashScreen()
+        splash.setKeepOnScreenCondition { !ready }
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        machines = MachineStore(applicationContext)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val h = host
+                if (screen == Screen.Web && h != null) h.handleBack { moveTaskToBack(true) } else moveTaskToBack(true)
+            }
+        })
+
+        setContent {
+            HermesTheme {
+                when (val s = screen) {
+                    is Screen.Loading -> LoadingScreen(s.label)
+                    is Screen.Connect -> ConnectScreen(
+                        initialUrl = lastUrl.ifBlank { BuildConfig.DEFAULT_MACHINE_URL },
+                        error = s.error,
+                        busy = s.busy,
+                        onConnect = ::connect,
+                    )
+                    is Screen.Error -> ErrorScreen(s.title, s.message, onRetry = ::retry, onChangeMachine = ::changeMachine)
+                    Screen.Web -> Box(Modifier.fillMaxSize().background(Color(barColor))) {
+                        AndroidView(
+                            factory = { host!!.webView.also { (it.parent as? ViewGroup)?.removeView(it) } },
+                            modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
+                        )
+                    }
+                }
+            }
+        }
+
+        lifecycleScope.launch {
+            val saved = machines.url()
+            ready = true
+            if (saved == null) screen = Screen.Connect() else open(saved)
+        }
+    }
+
+    // ---- flow ---------------------------------------------------------------------------------
+
+    private fun connect(raw: String) {
+        val origin = normalizeMachineUrl(raw)
+        if (origin == null) {
+            screen = Screen.Connect(error = "Не похоже на адрес. Пример: https://hermes.example.com")
+            return
+        }
+        lastUrl = origin
+        if (origin.startsWith("http://")) {
+            screen = Screen.Connect(error = "Нужен HTTPS: без него не работают микрофон, уведомления и буфер обмена.")
+            return
+        }
+        screen = Screen.Connect(busy = true)
+        lifecycleScope.launch {
+            when (val r = probeMachine(origin)) {
+                is ProbeResult.Ok -> {
+                    machines.save(origin)
+                    startWeb(origin)
+                }
+                is ProbeResult.Failed -> screen = Screen.Connect(error = r.reason)
+            }
+        }
+    }
+
+    private suspend fun open(origin: String) {
+        lastUrl = origin
+        screen = Screen.Loading("Подключаюсь к ${Uri.parse(origin).host}…")
+        when (val r = probeMachine(origin)) {
+            is ProbeResult.Ok -> startWeb(origin)
+            is ProbeResult.Failed -> screen = Screen.Error("Hermes недоступен", r.reason)
+        }
+    }
+
+    private fun startWeb(origin: String) {
+        webViewTooOld()?.let { screen = Screen.Error("Обновите WebView", it); return }
+        val existing = host
+        if (existing == null || existing.origin != origin) {
+            existing?.destroy()
+            host = HermesWebHost(this, origin, this).also { it.load() }
+        } else {
+            existing.reload()
+        }
+        screen = Screen.Web
+    }
+
+    private fun retry() {
+        lifecycleScope.launch {
+            val origin = lastUrl.ifBlank { machines.url().orEmpty() }
+            if (origin.isBlank()) screen = Screen.Connect() else open(origin)
+        }
+    }
+
+    private fun changeMachine() {
+        host?.destroy()
+        host = null
+        screen = Screen.Connect()
+    }
+
+    private fun webViewTooOld(): String? {
+        val pkg = WebViewCompat.getCurrentWebViewPackage(this) ?: return "На устройстве не найден Android System WebView."
+        val major = pkg.versionName?.substringBefore('.')?.toIntOrNull() ?: return null
+        return if (major < MIN_WEBVIEW_MAJOR) {
+            "Android System WebView $major слишком старый для Hermes. Обновите «Android System WebView» и Chrome в Google Play."
+        } else null
+    }
+
+    // ---- WebHostCallbacks ---------------------------------------------------------------------
+
+    override fun onThemeColor(color: Int) {
+        barColor = color
+        val light = ColorUtils.calculateLuminance(color) > 0.5
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = light
+            isAppearanceLightNavigationBars = light
+        }
+    }
+
+    override fun onMainFrameError(title: String, message: String) {
+        screen = Screen.Error(title, message)
+    }
+
+    override fun onRendererGone() {
+        val origin = host?.origin ?: lastUrl
+        (host?.webView?.parent as? ViewGroup)?.removeView(host?.webView)
+        host?.destroy()
+        host = null
+        screen = Screen.Error("Страница упала", "Процесс WebView завершился. Нажмите «Повторить», чтобы открыть $origin заново.")
+    }
+
+    override fun onShowFileChooser(callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams): Boolean {
+        pendingFiles?.onReceiveValue(null)
+        pendingFiles = callback
+        val accepts = params.acceptTypes.filter { it.isNotBlank() }
+        val pick = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            if (accepts.isNotEmpty()) putExtra(Intent.EXTRA_MIME_TYPES, accepts.flatMap(::expandAccept).distinct().toTypedArray())
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE)
+        }
+        val extras = mutableListOf<Intent>()
+        val wantsImages = accepts.isEmpty() || accepts.any { it.startsWith("image") || it == "*/*" }
+        if (wantsImages && hasPermission(Manifest.permission.CAMERA)) {
+            val dir = File(cacheDir, "camera").apply { mkdirs() }
+            val file = File(dir, "photo-${System.currentTimeMillis()}.jpg")
+            cameraOutput = FileProvider.getUriForFile(this, "$packageName.files", file)
+            extras += Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                .putExtra(MediaStore.EXTRA_OUTPUT, cameraOutput)
+                .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        } else {
+            cameraOutput = null
+        }
+        val chooser = Intent.createChooser(pick, null).apply {
+            if (extras.isNotEmpty()) putExtra(Intent.EXTRA_INITIAL_INTENTS, extras.toTypedArray())
+        }
+        return try {
+            fileChooser.launch(chooser)
+            true
+        } catch (_: Exception) {
+            pendingFiles = null
+            false
+        }
+    }
+
+    override fun onPermissionRequest(request: PermissionRequest) {
+        val needed = request.resources.mapNotNull(::permissionFor).filterNot(::hasPermission)
+        if (needed.isEmpty()) {
+            request.grant(request.resources.filter { permissionFor(it) != null || it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID }.toTypedArray())
+            return
+        }
+        pendingPermission?.deny()
+        pendingPermission = request
+        permissionLauncher.launch(needed.toTypedArray())
+    }
+
+    // ---- lifecycle ----------------------------------------------------------------------------
+
+    override fun onStop() {
+        super.onStop()
+        CookieManager.getInstance().flush()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) host?.destroy()
+        super.onDestroy()
+    }
+
+    // ---- helpers ------------------------------------------------------------------------------
+
+    private fun permissionFor(resource: String): String? = when (resource) {
+        PermissionRequest.RESOURCE_AUDIO_CAPTURE -> Manifest.permission.RECORD_AUDIO
+        PermissionRequest.RESOURCE_VIDEO_CAPTURE -> Manifest.permission.CAMERA
+        else -> null
+    }
+
+    private fun hasPermission(perm: String) =
+        ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+
+    /** `accept` may hold extensions (".pdf"); the picker only understands MIME types. */
+    private fun expandAccept(accept: String): List<String> = accept.split(',').map { it.trim() }.mapNotNull { a ->
+        when {
+            a.contains('/') -> a
+            a.startsWith('.') -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(a.drop(1))
+            else -> null
+        }
+    }.ifEmpty { listOf("*/*") }
+}

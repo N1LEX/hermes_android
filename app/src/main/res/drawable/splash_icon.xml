@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Splash icon: the art inside a white disc, scaled into the splash safe area. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:left="24dp" android:top="24dp" android:right="24dp" android:bottom="24dp">
+        <shape android:shape="oval">
+            <solid android:color="@color/icon_background" />
+        </shape>
+    </item>
+    <item android:left="30dp" android:top="30dp" android:right="30dp" android:bottom="30dp"
+        android:drawable="@drawable/hermes_icon_art" />
+</layer-list>

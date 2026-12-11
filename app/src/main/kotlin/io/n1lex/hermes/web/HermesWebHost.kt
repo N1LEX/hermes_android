@@ -1,0 +1,326 @@
+package io.n1lex.hermes.web
+
+import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.ActivityNotFoundException
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
+import android.util.Log
+import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
+import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.browser.customtabs.CustomTabColorSchemeParams
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import io.n1lex.hermes.BuildConfig
+import org.json.JSONObject
+
+/** What the Activity does for the WebView: OS dialogs, permissions and screen switches. */
+interface WebHostCallbacks {
+    fun onThemeColor(color: Int)
+    fun onMainFrameError(title: String, message: String)
+    fun onRendererGone()
+    fun onShowFileChooser(callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams): Boolean
+    fun onPermissionRequest(request: PermissionRequest)
+}
+
+/**
+ * The WebView that hosts the official Hermes Webapp (the Desktop v1.0.0 renderer served by the
+ * gateway), plus the native bridges it lacks in a WebView. Only [origin] is trusted: the bridge
+ * script and the message listener are installed for that origin alone, and navigation anywhere
+ * else leaves the app (Custom Tabs / the matching app).
+ */
+@SuppressLint("SetJavaScriptEnabled")
+class HermesWebHost(
+    private val context: Context,
+    val origin: String,
+    private val callbacks: WebHostCallbacks,
+) {
+    private val originUri: Uri = Uri.parse(origin)
+    val webView: WebView = WebView(context)
+
+    init {
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
+        with(webView.settings) {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            setSupportMultipleWindows(false)
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportZoom(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+            textZoom = 100
+            userAgentString = "$userAgentString HermesAndroid/${BuildConfig.VERSION_NAME}"
+            safeBrowsingEnabled = true
+        }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, false)
+        }
+        CookieManager.getInstance().apply {
+            setAcceptCookie(true)
+            setAcceptThirdPartyCookies(webView, false)
+        }
+        webView.setBackgroundColor(android.graphics.Color.parseColor("#0A0A1A"))
+        webView.overScrollMode = WebView.OVER_SCROLL_NEVER
+        installBridge()
+        webView.webViewClient = Client()
+        webView.webChromeClient = Chrome()
+        webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            download(url, contentDisposition, mimeType)
+        }
+    }
+
+    fun load(path: String = "/") = webView.loadUrl(origin + path)
+
+    fun reload() = webView.reload()
+
+    /** Android back: close an open dialog/sheet/menu first (Esc, as the Webapp expects), then walk
+     *  the page history, then give up so the Activity can move to the background. */
+    fun handleBack(onUnhandled: () -> Unit) {
+        webView.evaluateJavascript("window.__hermesAndroidBack ? window.__hermesAndroidBack() : 'none'") { result ->
+            val consumed = result?.trim('"') == "escape"
+            when {
+                consumed -> Unit
+                webView.canGoBack() -> webView.goBack()
+                else -> onUnhandled()
+            }
+        }
+    }
+
+    fun destroy() {
+        webView.stopLoading()
+        webView.destroy()
+    }
+
+    // ---- bridge -------------------------------------------------------------------------------
+
+    private fun installBridge() {
+        val rules = setOf(origin)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(webView, "hermesAndroid", rules) { _, message, sourceOrigin, isMainFrame, _ ->
+                if (isMainFrame && sameOrigin(sourceOrigin)) onBridgeMessage(message.data ?: return@addWebMessageListener)
+            }
+        }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(webView, bridgeScript(), rules)
+        }
+    }
+
+    private fun bridgeScript(): String =
+        context.assets.open("bridge/hermes-bridge.js").bufferedReader().use { it.readText() }
+
+    private fun onBridgeMessage(raw: String) {
+        val msg = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        when (msg.optString("type")) {
+            "themeColor" -> parseCssColor(msg.optString("color"))?.let(callbacks::onThemeColor)
+            "blob" -> saveBlob(msg.optString("filename"), msg.optString("mime"), msg.optString("data"))
+            "blobError" -> toast("Не удалось сохранить файл: ${msg.optString("message")}")
+        }
+    }
+
+    // ---- navigation ---------------------------------------------------------------------------
+
+    private fun sameOrigin(uri: Uri?): Boolean =
+        uri != null && uri.scheme == originUri.scheme && uri.host == originUri.host && uri.port == originUri.port
+
+    private fun openExternally(uri: Uri) {
+        val scheme = uri.scheme?.lowercase()
+        try {
+            if (scheme == "http" || scheme == "https") {
+                CustomTabsIntent.Builder()
+                    .setDefaultColorSchemeParams(CustomTabColorSchemeParams.Builder().setToolbarColor(0xFF0A0A1A.toInt()).build())
+                    .build()
+                    .launchUrl(context, uri)
+            } else if (scheme == "intent") {
+                val intent = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE); component = null; selector = null
+                }
+                context.startActivity(intent)
+            } else if (scheme in setOf("mailto", "tel", "sms", "geo", "market", "tg")) {
+                context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        } catch (_: ActivityNotFoundException) {
+            toast("Нет приложения, чтобы открыть ссылку")
+        } catch (_: Exception) {
+            // malformed intent: URI — ignore
+        }
+    }
+
+    private inner class Client : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            val uri = request.url
+            if (sameOrigin(uri)) return false
+            if (uri.scheme == "about" || uri.scheme == "data" || uri.scheme == "blob") return false
+            openExternally(uri)
+            return true
+        }
+
+        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+            // Fallback for WebViews without DOCUMENT_START_SCRIPT: inject as early as we can.
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) && sameOrigin(Uri.parse(url ?: ""))) {
+                view.evaluateJavascript(bridgeScript(), null)
+            }
+        }
+
+        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+            if (!request.isForMainFrame) return
+            val (title, message) = when (error.errorCode) {
+                ERROR_HOST_LOOKUP -> "Нет сети" to "Адрес ${originUri.host} не находится. Проверьте интернет."
+                ERROR_CONNECT, ERROR_TIMEOUT -> "Сервер недоступен" to "Не удалось подключиться к ${originUri.host}."
+                ERROR_FAILED_SSL_HANDSHAKE -> "Ошибка HTTPS" to error.description.toString()
+                else -> "Ошибка загрузки" to "${error.description} (код ${error.errorCode})"
+            }
+            callbacks.onMainFrameError(title, message)
+        }
+
+        override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+            if (!request.isForMainFrame) return
+            if (response.statusCode in setOf(502, 503, 504, 530)) {
+                callbacks.onMainFrameError(
+                    "Hermes недоступен",
+                    "Сервер ответил HTTP ${response.statusCode}: gateway перезапускается или Webapp выключен.",
+                )
+            }
+        }
+
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            callbacks.onRendererGone()
+            return true
+        }
+    }
+
+    private inner class Chrome : WebChromeClient() {
+        override fun onShowFileChooser(
+            webView: WebView,
+            filePathCallback: ValueCallback<Array<Uri>>,
+            fileChooserParams: FileChooserParams,
+        ): Boolean = callbacks.onShowFileChooser(filePathCallback, fileChooserParams)
+
+        override fun onPermissionRequest(request: PermissionRequest) {
+            if (sameOrigin(request.origin)) callbacks.onPermissionRequest(request) else request.deny()
+        }
+
+        override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+            if (BuildConfig.DEBUG) Log.d("HermesWeb", "${consoleMessage.messageLevel()}: ${consoleMessage.message()}")
+            return true
+        }
+    }
+
+    // ---- downloads (bridge 3) -----------------------------------------------------------------
+
+    private fun download(url: String, contentDisposition: String?, mimeType: String?) {
+        when {
+            url.startsWith("blob:") -> {
+                val js = "window.__hermesAndroidSaveBlob && window.__hermesAndroidSaveBlob(" +
+                    "${JSONObject.quote(url)}, window.__hermesAndroidLastBlobName || '', ${JSONObject.quote(mimeType ?: "")})"
+                webView.evaluateJavascript(js, null)
+            }
+            url.startsWith("data:") -> {
+                val comma = url.indexOf(',')
+                if (comma < 0) return
+                val meta = url.substring(5, comma)
+                val payload = url.substring(comma + 1)
+                val bytes = if (meta.endsWith(";base64")) Base64.decode(payload, Base64.DEFAULT) else Uri.decode(payload).toByteArray()
+                val mime = meta.substringBefore(';').ifBlank { "application/octet-stream" }
+                writeToDownloads(URLUtil.guessFileName(url, contentDisposition, mime), mime, bytes)
+            }
+            else -> {
+                val uri = Uri.parse(url)
+                val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                val request = DownloadManager.Request(uri)
+                    .setTitle(name)
+                    .setMimeType(mimeType)
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Hermes/$name")
+                    .addRequestHeader("User-Agent", webView.settings.userAgentString)
+                if (sameOrigin(uri)) {
+                    CookieManager.getInstance().getCookie(url)?.let { request.addRequestHeader("Cookie", it) }
+                }
+                val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                dm.enqueue(request)
+                toast("Скачивание: $name")
+            }
+        }
+    }
+
+    private fun saveBlob(filename: String, mime: String, base64: String) {
+        if (base64.length > MAX_BLOB_BASE64) {
+            toast("Файл слишком большой для сохранения из страницы")
+            return
+        }
+        val bytes = runCatching { Base64.decode(base64, Base64.DEFAULT) }.getOrNull() ?: return
+        val name = filename.ifBlank { URLUtil.guessFileName(null, null, mime) }
+        writeToDownloads(name, mime.ifBlank { "application/octet-stream" }, bytes)
+    }
+
+    private fun writeToDownloads(name: String, mime: String, bytes: ByteArray) {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Hermes")
+        }
+        val item = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        if (item == null) {
+            toast("Не удалось сохранить $name")
+            return
+        }
+        resolver.openOutputStream(item)?.use { it.write(bytes) }
+        toast("Сохранено в Загрузки/Hermes: $name")
+    }
+
+    private fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+
+    companion object {
+        /** ~48 MiB of payload; larger files should come through a real URL download. */
+        private const val MAX_BLOB_BASE64 = 64 * 1024 * 1024
+
+        /** Parses what CSS hands back: #rgb, #rrggbb, #rrggbbaa, rgb()/rgba(). */
+        fun parseCssColor(css: String): Int? {
+            val s = css.trim().lowercase()
+            return runCatching {
+                when {
+                    s.startsWith("#") -> {
+                        val hex = s.drop(1)
+                        when (hex.length) {
+                            3 -> android.graphics.Color.parseColor("#" + hex.map { "$it$it" }.joinToString(""))
+                            6 -> android.graphics.Color.parseColor(s)
+                            8 -> android.graphics.Color.parseColor("#" + hex.substring(6) + hex.substring(0, 6))
+                            else -> null
+                        }
+                    }
+                    s.startsWith("rgb") -> {
+                        val parts = s.substringAfter('(').substringBefore(')').split(',', ' ', '/').filter { it.isNotBlank() }
+                        val (r, g, b) = parts.take(3).map { it.trim().toFloat().toInt().coerceIn(0, 255) }
+                        val a = parts.getOrNull(3)?.trim()?.toFloat()?.let { (it * 255).toInt().coerceIn(0, 255) } ?: 255
+                        if (a == 0) null else android.graphics.Color.argb(255, r, g, b)
+                    }
+                    else -> null
+                }
+            }.getOrNull()
+        }
+    }
+}
